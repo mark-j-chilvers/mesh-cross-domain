@@ -11,7 +11,7 @@ MeshCA is the default when enabling ASM via the GKE Fleet. When using MeshCA cer
 ### setup Edge to Mesh on first project
 
 Expose Mesh Ingress Gateway as external L7 managed Gateway
-```
+```bash
 export PROJECT_1=[your-source-project-id]
 export PROJECT_1_NUMBER=$(gcloud projects describe ${PROJECT_1} --format="value(projectNumber)")
 gcloud config set project ${PROJECT_1}
@@ -29,7 +29,7 @@ gcloud services enable container.googleapis.com
 Create a GKE Autopilot cluster:
 
 **Note:** Assumes a VPC named `default` exists
-```
+```bash
 gcloud container --project ${PROJECT_1} clusters create-auto \
    ${CLUSTER_1_NAME} --region ${CLUSTER_1_LOCATION} --release-channel rapid --enable-fleet
 
@@ -42,30 +42,34 @@ gcloud container clusters update ${CLUSTER_1_NAME} --project ${PROJECT_1} --regi
 gcloud container fleet mesh update \
   --management automatic \
   --memberships ${CLUSTER_1_NAME}
-kubectl create namespace asm-ingress-ext
-kubectl label namespace asm-ingress-ext istio-injection=enabled
+kubectl --context=${CONTEXT_1} create namespace asm-ingress-ext
+kubectl --context=${CONTEXT_1} label namespace asm-ingress-ext istio-injection=enabled
 ```
 We'll create a self-signed cert to encrypt traffic between the LB and the backends
-```
+```bash
 openssl req -new -newkey rsa:4096 -days 365 -nodes -x509 \
- -subj "/CN=frontend.endpoints.${PROJECT}.cloud.goog/O=Edge2Mesh Inc" \
- -keyout frontend.endpoints.${PROJECT}.cloud.goog.key \
- -out frontend.endpoints.${PROJECT}.cloud.goog.crt
+ -subj "/CN=frontend.endpoints.${PROJECT_1}.cloud.goog/O=Edge2Mesh Inc" \
+ -addext "basicConstraints=critical,CA:FALSE" \
+ -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+ -addext "extendedKeyUsage=serverAuth" \
+ -addext "subjectAltName=DNS:frontend.endpoints.${PROJECT_1}.cloud.goog" \
+ -keyout frontend.endpoints.${PROJECT_1}.cloud.goog.key \
+ -out frontend.endpoints.${PROJECT_1}.cloud.goog.crt
 
-kubectl -n asm-ingress-ext create secret tls edge2mesh-credential \
- --key=frontend.endpoints.${PROJECT}.cloud.goog.key \
- --cert=frontend.endpoints.${PROJECT}.cloud.goog.crt
+kubectl --context=${CONTEXT_1} -n asm-ingress-ext create secret tls edge2mesh-credential \
+ --key=frontend.endpoints.${PROJECT_1}.cloud.goog.key \
+ --cert=frontend.endpoints.${PROJECT_1}.cloud.goog.crt
 ```
 Now we ready a deployment of Mesh Ingress Gateway
 **Note:** check mesh is provisioned via `gcloud container fleet mesh describe`
-```
+```bash
 mkdir -p ${WORKDIR}/asm-ig/base
 cat <<EOF > ${WORKDIR}/asm-ig/base/kustomization.yaml
 resources:
   - github.com/GoogleCloudPlatform/anthos-service-mesh-samples/docs/ingress-gateway-asm-manifests/base
 EOF
 
-mkdir ${WORKDIR}/asm-ig/variant
+mkdir -p ${WORKDIR}/asm-ig/variant
 cat <<EOF > ${WORKDIR}/asm-ig/variant/role.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -126,7 +130,7 @@ spec:
       name: https
       protocol: HTTPS
     hosts:
-    - "*" # IMPORTANT: Must use wildcard here when using SSL, see note below
+    - "*" # IMPORTANT: Must use wildcard here when using SSL
     tls:
       mode: SIMPLE
       credentialName: edge2mesh-credential
@@ -149,7 +153,7 @@ EOF
 
 ```
 apply it to our cluster
-```
+```bash
 kubectl --context=${CONTEXT_1} apply -k ${WORKDIR}/asm-ig/variant
 
 cat <<EOF >${WORKDIR}/ingress-gateway-healthcheck.yaml
@@ -165,13 +169,13 @@ spec:
     #healthyThreshold: HEALTHY_THRESHOLD
     #unhealthyThreshold: UNHEALTHY_THRESHOLD
     logConfig:
-      enabled: True
+      enabled: true
     config:
       type: HTTP
       httpHealthCheck:
         #portSpecification: USE_NAMED_PORT
+        #portName: status-port
         port: 15021
-        portName: status-port
         #host: HOST
         requestPath: /healthz/ready
         #response: RESPONSE
@@ -199,25 +203,25 @@ info:
   title: "Cloud Endpoints DNS"
   version: "1.0.0"
 paths: {}
-host: "frontend.endpoints.${PROJECT}.cloud.goog"
+host: "frontend.endpoints.${PROJECT_1}.cloud.goog"
 x-google-endpoints:
-- name: "frontend.endpoints.${PROJECT}.cloud.goog"
+- name: "frontend.endpoints.${PROJECT_1}.cloud.goog"
   target: "${GCLB_IP}"
 EOF
 
 gcloud endpoints services deploy ${WORKDIR}/dns-spec.yaml
-gcloud services enable certificatemanager.googleapis.com --project=${PROJECT}
-gcloud --project=${PROJECT} certificate-manager certificates create edge2mesh-cert \
-    --domains="frontend.endpoints.${PROJECT}.cloud.goog"
-gcloud --project=${PROJECT} certificate-manager maps create edge2mesh-cert-map
-gcloud --project=${PROJECT} certificate-manager maps entries create edge2mesh-cert-map-entry \
+gcloud services enable certificatemanager.googleapis.com --project=${PROJECT_1}
+gcloud --project=${PROJECT_1} certificate-manager certificates create edge2mesh-cert \
+    --domains="frontend.endpoints.${PROJECT_1}.cloud.goog"
+gcloud --project=${PROJECT_1} certificate-manager maps create edge2mesh-cert-map
+gcloud --project=${PROJECT_1} certificate-manager maps entries create edge2mesh-cert-map-entry \
     --map="edge2mesh-cert-map" \
     --certificates="edge2mesh-cert" \
-    --hostname="frontend.endpoints.${PROJECT}.cloud.goog"
+    --hostname="frontend.endpoints.${PROJECT_1}.cloud.goog"
 
 cat <<EOF > ${WORKDIR}/gke-gateway.yaml
 kind: Gateway
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 metadata:
   name: external-http
   namespace: asm-ingress-ext
@@ -240,7 +244,7 @@ EOF
 kubectl --context=${CONTEXT_1} apply -f ${WORKDIR}/gke-gateway.yaml
 
 cat << EOF > ${WORKDIR}/default-httproute.yaml
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: default-httproute
@@ -263,7 +267,7 @@ kubectl --context=${CONTEXT_1} apply -f ${WORKDIR}/default-httproute.yaml
 
 cat << EOF > ${WORKDIR}/default-httproute-redirect.yaml
 kind: HTTPRoute
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 metadata:
   name: http-to-https-redirect-httproute
   namespace: asm-ingress-ext
@@ -286,7 +290,7 @@ kubectl --context=${CONTEXT_1} apply -f ${WORKDIR}/default-httproute-redirect.ya
 
 We put this in a different project with no connectivity to the first
 
-```
+```bash
 export PROJECT_2=[your-target-project-id]
 export PROJECT_2_NUMBER=$(gcloud projects describe ${PROJECT_2} --format="value(projectNumber)")
 gcloud config set project ${PROJECT_2}
@@ -310,23 +314,23 @@ gcloud container clusters update ${CLUSTER_2_NAME} --project ${PROJECT_2} --regi
 gcloud --project ${PROJECT_2} container fleet mesh update \
   --management automatic \
   --memberships ${CLUSTER_2_NAME}
-kubectl create namespace asm-ingress-int
-kubectl label namespace asm-ingress-int istio-injection=enabled
+kubectl --context=${CONTEXT_2} create namespace asm-ingress-int
+kubectl --context=${CONTEXT_2} label namespace asm-ingress-int istio-injection=enabled
 
 ```
-For the sake of similicity we'll expose the "internal" mesh Ingress Gateway exernally via a L4 NLB.
+For the sake of simplicity we'll expose the "internal" mesh Ingress Gateway externally via a L4 NLB.
 
 L7 can't be used since we want to enforce mTLS between meshes, so mTLS from source service will
 be terminated at the target mesh ingress gateway
-```
+```bash
 gcloud compute addresses create ing-gclb-ip --project ${PROJECT_2} --region ${CLUSTER_2_LOCATION}
 export GCNLB_IP=$(gcloud compute addresses describe ing-gclb-ip \
-  --global --format "value(address)")
+  --project ${PROJECT_2} --region ${CLUSTER_2_LOCATION} --format "value(address)")
 echo ${GCNLB_IP}
 ```
 We create a DNS entry, but if L4 ILB is created and exposed via PSC an internal zone Cloud DNS entry would
 be created for the "consumer" PSC IP address
-```
+```bash
 cat <<EOF > ${WORKDIR}/dns-spec.yaml
 swagger: "2.0"
 info:
@@ -334,9 +338,9 @@ info:
   title: "Cloud Endpoints DNS"
   version: "1.0.0"
 paths: {}
-host: "ig.endpoints.${PROJECT}.cloud.goog"
+host: "ig.endpoints.${PROJECT_2}.cloud.goog"
 x-google-endpoints:
-- name: "ig.endpoints.${PROJECT}.cloud.goog"
+- name: "ig.endpoints.${PROJECT_2}.cloud.goog"
   target: "${GCNLB_IP}"
 EOF
 
@@ -345,14 +349,14 @@ gcloud --project ${PROJECT_2} endpoints services deploy ${WORKDIR}/dns-spec.yaml
 Now let's ready the target mesh ingress gateway deployment.
 Note - the Kustomize for the service object can be updated to create an "Internal" L4 NLB
 as needed to meet requirements for exposing a PSC backend
-```
+```bash
 mkdir -p ${WORKDIR}/asm-ig/base
 cat <<EOF > ${WORKDIR}/asm-ig/base/kustomization.yaml
 resources:
   - github.com/GoogleCloudPlatform/anthos-service-mesh-samples/docs/ingress-gateway-asm-manifests/base
 EOF
 
-mkdir ${WORKDIR}/asm-ig/variant
+mkdir -p ${WORKDIR}/asm-ig/variant
 
 cat <<EOF > ${WORKDIR}/asm-ig/variant/service-proto-type.yaml
 apiVersion: v1
@@ -409,9 +413,9 @@ EOF
 
 kubectl --context=${CONTEXT_2} apply -k ${WORKDIR}/asm-ig/variant
 ```
-Now we'll deploy a `wherami` frontend in the source cluster that willl call
+Now we'll deploy a `whereami` frontend in the source cluster that will call
 `whereami` backend in the target cluster
-```
+```bash
 kubectl --context=${CONTEXT_1} create ns frontend
 kubectl --context=${CONTEXT_1} label namespace frontend istio-injection=enabled
 kubectl --context=${CONTEXT_2} create ns backend
@@ -424,7 +428,7 @@ resources:
   - github.com/GoogleCloudPlatform/kubernetes-engine-samples/quickstarts/whereami/k8s
 EOF
 
-mkdir ${WORKDIR}/whereami-backend/variant
+mkdir -p ${WORKDIR}/whereami-backend/variant
 
 cat <<EOF > ${WORKDIR}/whereami-backend/variant/cm-flag.yaml 
 apiVersion: v1
@@ -448,8 +452,10 @@ EOF
 cat <<EOF > ${WORKDIR}/whereami-backend/variant/kustomization.yaml 
 nameSuffix: "-backend"
 namespace: backend
-commonLabels:
-  app: whereami-backend
+labels:
+- pairs:
+    app: whereami-backend
+  includeSelectors: true
 resources:
 - ../base
 patches:
@@ -470,7 +476,7 @@ resources:
   - github.com/GoogleCloudPlatform/kubernetes-engine-samples/quickstarts/whereami/k8s
 EOF
 
-mkdir whereami-frontend/variant
+mkdir -p ${WORKDIR}/whereami-frontend/variant
 
 cat <<EOF > ${WORKDIR}/whereami-frontend/variant/cm-flag.yaml 
 apiVersion: v1
@@ -494,8 +500,10 @@ EOF
 cat <<EOF > ${WORKDIR}/whereami-frontend/variant/kustomization.yaml 
 nameSuffix: "-frontend"
 namespace: frontend
-commonLabels:
-  app: whereami-frontend
+labels:
+- pairs:
+    app: whereami-frontend
+  includeSelectors: true
 resources:
 - ../base
 patches:
@@ -537,9 +545,9 @@ This one just points to "/" path
 **Note** There are 2 mTLS "hops". On the first hop we grab the identity and put it into
 a new header (always replacing any existing value) so we may use it on an `AuthorizationPolicy`
 in the second mTLS "hop" (from target IG to target service).
-```
+```bash
 kubectl apply --context=${CONTEXT_2} -f - <<EOF
-    apiVersion: networking.istio.io/v1alpha3
+    apiVersion: networking.istio.io/v1beta1
     kind: VirtualService
     metadata:
       name: whereami-vs
@@ -602,7 +610,7 @@ EOF
 ```
 Now we create AuthorizationPolicies to secure the Ingress Gateway as tightly as we would like.
 We will start with "allow nothing" which will block ALL service calls within the target mesh unless a specific ALLOW AuthPol is created.
-```
+```bash
 kubectl apply --context=${CONTEXT_2} -f - <<EOF
     apiVersion: security.istio.io/v1beta1
     kind: AuthorizationPolicy
@@ -618,7 +626,7 @@ Next we must create an ALLOW policy for the IG
 In this example we'll allow any service identity from the source mesh to reach the IG.
 
 However - this can be as specific as you desire (i.e. could be a list of namespaces - ns - or services - sa)
-```
+```bash
 kubectl apply --context=${CONTEXT_2} -f - <<EOF
     apiVersion: security.istio.io/v1beta1
     kind: AuthorizationPolicy
@@ -640,7 +648,7 @@ Now we create our AuthPol for the target service itself
 
 **Note:** this policy references the header we set on the target IG
 (since the principal is now the service account for the target Ingress Gateway)
-```
+```bash
 kubectl apply --context=${CONTEXT_2} -f - <<EOF
     apiVersion: security.istio.io/v1beta1
     kind: AuthorizationPolicy
@@ -654,12 +662,12 @@ kubectl apply --context=${CONTEXT_2} -f - <<EOF
         - source:
             namespaces: ["asm-ingress-int"]
         when:
-        - key: request.headers[San-Uri-Seen-At-Gateway]
+        - key: request.headers[san-uri-seen-at-gateway]
           values: ["spiffe://${PROJECT_1}.svc.id.goog/ns/frontend/sa/whereami-frontend"]
 EOF
 ```
 Set mTLS **strict** on both clusters / meshes
-```
+```bash
 kubectl apply --context=${CONTEXT_1} --namespace istio-system -f - <<EOF
     apiVersion: "security.istio.io/v1beta1"
     kind: "PeerAuthentication"
@@ -680,6 +688,6 @@ kubectl apply --context=${CONTEXT_2} --namespace istio-system -f - <<EOF
         mode: STRICT
 EOF
 ```
-Now we can curl the frontend service as observe a successful call to the backend
+Now we can curl the frontend service and observe a successful call to the backend
 
 `curl -s https://frontend.endpoints.${PROJECT_1}.cloud.goog`
